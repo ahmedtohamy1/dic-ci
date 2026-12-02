@@ -77,6 +77,9 @@ on:
       PLAY_SERVICE_ACCOUNT_JSON:
         description: Google Play service account JSON key (Play Developer API)
         required: false
+      DIC_CORE_TOKEN:
+        description: Read-only token used to fetch the private dic-flutter-core package
+        required: false
       KEYSTORE_BASE64:
         description: Base64-encoded upload keystore (.jks)
         required: true
@@ -254,6 +257,18 @@ jobs:
           open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
           print(f"Wrote {path} (storeFile={os.environ['KEYSTORE_STORE_FILE']})")
           PY
+
+      - name: Authorise private git dependency
+        env:
+          DIC_CORE_TOKEN: ${{ secrets.DIC_CORE_TOKEN }}
+        run: |
+          if [ -n "${DIC_CORE_TOKEN:-}" ]; then
+            git config --global \
+              url."https://x-access-token:${DIC_CORE_TOKEN}@github.com/".insteadOf \
+              "https://github.com/"
+          else
+            echo "DIC_CORE_TOKEN not set; assuming the git package is public"
+          fi
 
       - name: Get dependencies
         run: flutter pub get
