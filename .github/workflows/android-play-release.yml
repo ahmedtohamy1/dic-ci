@@ -1,0 +1,336 @@
+name: Android · Google Play release
+
+# Reusable workflow: builds a signed AAB and uploads it to Google Play.
+# Call it from an app repo:
+#
+#   jobs:
+#     release:
+#       uses: ahmedtohamy1/dic-flutter-core/.github/workflows/android-play-release.yml@main
+#       with:
+#         package_name: com.diginnocent.example
+#         key_properties_path: android/key.properties
+#       secrets:
+#         PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+#         KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+#         KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+#         KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+#         KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+
+on:
+  workflow_call:
+    inputs:
+      package_name:
+        description: Android applicationId, e.g. com.diginnocent.pulsehub
+        required: true
+        type: string
+      flutter_version:
+        description: Flutter SDK version to build with
+        required: false
+        type: string
+        default: "3.50.1"
+      java_version:
+        description: JDK version (AGP 9 needs 17+; 21 recommended)
+        required: false
+        type: string
+        default: "21"
+      track:
+        description: Play track (internal, alpha, beta, production)
+        required: false
+        type: string
+        default: "internal"
+      status:
+        description: Release status (completed, draft, inProgress)
+        required: false
+        type: string
+        default: "completed"
+      user_fraction:
+        description: Staged rollout fraction, used when status=inProgress (0.0-1.0)
+        required: false
+        type: string
+        default: "1.0"
+      release_notes:
+        description: "What's new text for the en-US locale (optional)"
+        required: false
+        type: string
+        default: ""
+      key_properties_path:
+        description: Where key.properties must be written, relative to repo root
+        required: false
+        type: string
+        default: "android/key.properties"
+      keystore_store_file:
+        description: storeFile value written into key.properties (as Gradle resolves it)
+        required: false
+        type: string
+        default: "../../upload-keystore.jks"
+      bump_version:
+        description: Increment the build number in pubspec.yaml before building
+        required: false
+        type: boolean
+        default: true
+      dry_run:
+        description: Build and verify the AAB but do not upload or commit
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      PLAY_SERVICE_ACCOUNT_JSON:
+        description: Google Play service account JSON key (Play Developer API)
+        required: false
+      KEYSTORE_BASE64:
+        description: Base64-encoded upload keystore (.jks)
+        required: true
+      KEYSTORE_PASSWORD:
+        required: true
+      KEY_PASSWORD:
+        required: true
+      KEY_ALIAS:
+        required: false
+    outputs:
+      version:
+        description: Version that was built (name+build)
+        value: ${{ jobs.release.outputs.version }}
+      version_code:
+        description: versionCode that was built
+        value: ${{ jobs.release.outputs.version_code }}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish ${{ inputs.package_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PACKAGE_NAME: ${{ inputs.package_name }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      BUMP: ${{ inputs.bump_version }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Set up Java ${{ inputs.java_version }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up Flutter ${{ inputs.flutter_version }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version }}
+          cache: true
+
+      # Reads `version: x.y.z+build`, asks Play for the highest versionCode
+      # already used (when credentials are available), and writes max+1 back
+      # into pubspec.yaml. Never goes backwards.
+      - name: Resolve versionCode
+        id: version
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          pip install --quiet google-auth || echo "::warning::google-auth install failed, skipping Play version probe"
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.error
+
+          path = "pubspec.yaml"
+          text = open(path, encoding="utf-8").read()
+          m = re.search(r"^version:[ \t]*(\d+\.\d+\.\d+)\+(\d+)[ \t]*$", text, re.M)
+          if not m:
+              sys.exit("pubspec.yaml must have a 'version: x.y.z+build' line")
+
+          name, code = m.group(1), int(m.group(2))
+          bump = os.environ.get("BUMP", "true").lower() == "true"
+          dry = os.environ.get("DRY_RUN", "false").lower() == "true"
+          creds = os.environ.get("PLAY_SERVICE_ACCOUNT_JSON", "").strip()
+          play_max = None
+
+          if bump and not dry and creds:
+              try:
+                  from google.oauth2 import service_account
+                  from google.auth.transport.requests import Request
+
+                  sa = service_account.Credentials.from_service_account_info(
+                      json.loads(creds),
+                      scopes=["https://www.googleapis.com/auth/androidpublisher"],
+                  )
+                  sa.refresh(Request())
+                  base = ("https://androidpublisher.googleapis.com/androidpublisher/v3"
+                          f"/applications/{os.environ['PACKAGE_NAME']}")
+
+                  def call(method, url, body=None):
+                      data = json.dumps(body).encode() if body is not None else None
+                      req = urllib.request.Request(url, method=method, data=data, headers={
+                          "Authorization": f"Bearer {sa.token}",
+                          "Content-Type": "application/json",
+                      })
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          raw = resp.read()
+                      return json.loads(raw) if raw else {}
+
+                  edit_id = call("POST", f"{base}/edits", {})["id"]
+                  try:
+                      codes = [int(b["versionCode"]) for b in
+                               call("GET", f"{base}/edits/{edit_id}/bundles").get("bundles", [])]
+                      for track in call("GET", f"{base}/edits/{edit_id}/tracks").get("tracks", []):
+                          for rel in track.get("releases", []):
+                              codes += [int(v) for v in rel.get("versionCodes", [])]
+                  finally:
+                      try:
+                          call("DELETE", f"{base}/edits/{edit_id}")
+                      except Exception:
+                          pass
+                  play_max = max(codes) if codes else None
+                  print(f"Play highest versionCode: {play_max}")
+              except Exception as exc:
+                  print(f"::warning::Could not read Play versionCodes ({exc}); using pubspec build number only")
+
+          new_code = max(code, play_max or 0) + 1 if bump else code
+          if new_code != code:
+              text = text[:m.start()] + f"version: {name}+{new_code}" + text[m.end():]
+              open(path, "w", encoding="utf-8").write(text)
+
+          version = f"{name}+{new_code}"
+          print(f"Building version {version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"version_code={new_code}\n")
+          PY
+
+      - name: Commit bumped version
+        if: ${{ inputs.bump_version && !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- pubspec.yaml; then
+            echo "pubspec.yaml already up to date"
+            exit 0
+          fi
+          git add pubspec.yaml
+          git commit -m "chore(release): ${{ steps.version.outputs.version }} [skip ci]"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${{ github.ref_name }}"; then
+              exit 0
+            fi
+            echo "Push failed (attempt $attempt), rebasing and retrying..."
+            git pull --rebase origin "${{ github.ref_name }}"
+          done
+          echo "::error::Could not push the version bump after 3 attempts"
+          exit 1
+
+      - name: Configure signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PROPERTIES_PATH: ${{ inputs.key_properties_path }}
+          KEYSTORE_STORE_FILE: ${{ inputs.keystore_store_file }}
+        run: |
+          python3 - <<'PY'
+          import base64, os
+
+          open("upload-keystore.jks", "wb").write(
+              base64.b64decode(os.environ["KEYSTORE_BASE64"])
+          )
+
+          path = os.environ["KEY_PROPERTIES_PATH"]
+          os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+          lines = [
+              f"storePassword={os.environ['KEYSTORE_PASSWORD']}",
+              f"keyPassword={os.environ['KEY_PASSWORD']}",
+              f"keyAlias={os.environ.get('KEY_ALIAS') or 'upload'}",
+              f"storeFile={os.environ['KEYSTORE_STORE_FILE']}",
+          ]
+          open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+          print(f"Wrote {path} (storeFile={os.environ['KEYSTORE_STORE_FILE']})")
+          PY
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build app bundle
+        run: flutter build appbundle --release --no-pub
+
+      - name: Verify signing key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          AAB="build/app/outputs/bundle/release/app-release.aab"
+          [ -f "$AAB" ] || { echo "::error::AAB not found at $AAB"; exit 1; }
+          ALIAS="${KEY_ALIAS:-upload}"
+          EXPECTED=$(keytool -list -v -keystore upload-keystore.jks -alias "$ALIAS" \
+            -storepass "$KEYSTORE_PASSWORD" | sed -n 's/.*SHA256: //p' | head -1)
+          ACTUAL=$(keytool -printcert -jarfile "$AAB" | sed -n 's/.*SHA256: //p' | head -1)
+          echo "Upload key : $EXPECTED"
+          echo "AAB signer : $ACTUAL"
+          if [ -z "$ACTUAL" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::AAB was not signed with the configured upload key"
+            exit 1
+          fi
+
+      - name: Prepare release notes
+        id: notes
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          if [ -n "$RELEASE_NOTES" ]; then
+            mkdir -p whatsnew/en-US
+            python3 -c "import os; open('whatsnew/en-US/whatsnew', 'w', encoding='utf-8').write(os.environ['RELEASE_NOTES'].strip() + '\n')"
+            echo "path=whatsnew" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload to Google Play
+        if: ${{ !inputs.dry_run }}
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: ${{ inputs.package_name }}
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          track: ${{ inputs.track }}
+          status: ${{ inputs.status }}
+          userFraction: ${{ inputs.status == 'inProgress' && inputs.user_fraction || '' }}
+          whatsNewDirectory: ${{ steps.notes.outputs.path }}
+          mappingFile: ${{ hashFiles('build/app/outputs/mapping/release/mapping.txt') != '' && 'build/app/outputs/mapping/release/mapping.txt' || '' }}
+
+      - name: Upload build artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.package_name }}-${{ steps.version.outputs.version_code }}
+          path: |
+            build/app/outputs/bundle/release/app-release.aab
+            build/app/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "### Google Play release"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Package | \`${{ inputs.package_name }}\` |"
+            echo "| Version | \`${{ steps.version.outputs.version }}\` |"
+            echo "| Track | \`${{ inputs.track }}\` |"
+            echo "| Status | \`${{ inputs.status }}\` |"
+            echo "| Dry run | \`${{ inputs.dry_run }}\` |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo ""
+            echo "Artifact: \`${{ inputs.package_name }}-${{ steps.version.outputs.version_code }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
