@@ -132,6 +132,9 @@ jobs:
           flutter-version: ${{ inputs.flutter_version }}
           cache: true
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       # Reads `version: x.y.z+build`, asks Play for the highest versionCode
       # already used (when credentials are available), and writes max+1 back
       # into pubspec.yaml. Never goes backwards.
